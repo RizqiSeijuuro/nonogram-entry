@@ -363,12 +363,15 @@ function pickNodeBudget(width, height) {
         let outDir = '/output/' + id;
         let { width, height, rows, cols } = readPuzzle(inPath);
         let maxNodes = pickNodeBudget(width, height);
-        // Give this instance a fair share of whatever run time is left (never beyond
-        // RUN_DEADLINE), so one hard puzzle can't starve the ones still to come.
-        let remainingInstances = 11 - idx;
+        // Give this instance a generous but capped time budget (never beyond RUN_DEADLINE):
+        // a fixed per-instance cap works better here than splitting the remaining time evenly
+        // across remaining instances, because the small/medium puzzles (which reliably solve
+        // in a few seconds) would otherwise get shortchanged whenever an earlier-queued hard
+        // puzzle's "fair share" eats into the total - a hard puzzle that doesn't crack in 12s
+        // usually doesn't crack in 30s either, so reserving time for it ahead of an easy puzzle
+        // that's actually solvable is a net loss.
         let now = Date.now();
-        let share = Math.max(1000, (RUN_DEADLINE - now) / remainingInstances);
-        let instanceDeadline = Math.min(RUN_DEADLINE, now + share);
+        let instanceDeadline = Math.min(RUN_DEADLINE, now + 12000);
         let grid = solveInstance(width, height, rows, cols, maxNodes, instanceDeadline);
         if (grid) writeSolution(outDir, grid, width, height);
     }
