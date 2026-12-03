@@ -398,7 +398,7 @@ function pickNodeBudget(width, height) {
     if (area <= 400) return 300000;     // up to 20x20
     if (area <= 900) return 950000;     // up to 30x30
     if (area <= 2500) return 1800000;   // up to 50x50
-    return 500;                         // larger instances: search throughput here is only
+    return 3000;                         // larger instances: search throughput here is only
                                          // ~400-700 nodes/sec (measured). Tested up to 20000 here
                                          // (17x the original 1200 baseline) via grade-local
                                          // --driver docker: it changed NOTHING - same 6 instances
@@ -412,7 +412,7 @@ function pickNodeBudget(width, height) {
 function pickProbeBudget(width, height) {
     let area = width * height;
     if (area <= 2500) return 100000;    // generous: lets i005/i006-sized instances fully converge
-    return 500;                         // larger instances: measured to make only slow, partial
+    return 3000;                         // larger instances: measured to make only slow, partial
                                          // progress even at much larger budgets (30000 units still
                                          // left thousands of cells unknown) - this size uses a few
                                          // seconds productively without consuming the whole budget
