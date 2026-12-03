@@ -22,8 +22,14 @@ function readPuzzle(puzPath) {
 // Output a grid as solution.txt (each row: '#' for fill, '.' for empty)
 function writeSolution(outDir, grid, width, height) {
     if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+    // NOTE: must use (_, r) => ... here, not r => ...: Array(height).fill(0).map's
+    // callback receives (element, index), and every element is 0, so a single-param
+    // callback silently captures the constant VALUE (0), not the row index - that bug
+    // made every output row identical (always row 0's slice). Confirmed by direct
+    // run: solution.txt had the same '#'/'.' line repeated height times even though
+    // the solved in-memory grid was correct and each row's clue differs.
     const body = Array(height).fill(0).map(
-        r => grid.slice(r * width, (r + 1) * width).map(
+        (_, r) => grid.slice(r * width, (r + 1) * width).map(
             c => c === 1 ? '#' : '.').join('')).join('\n') + '\n';
     fs.writeFileSync(path.join(outDir, 'solution.txt'), body);
 }
@@ -349,7 +355,7 @@ function pickNodeBudget(width, height) {
     // competition's wall budget, so one hard instance can't starve the rest / time out
     // the whole process; search() checks it periodically and bails (leaving that
     // instance unsolved) instead of running indefinitely.
-    const RUN_DEADLINE = Date.now() + 45000;
+    const RUN_DEADLINE = Date.now() + 35000;
     // Puzzle IDs: i001 to i010
     for (let idx = 1; idx <= 10; ++idx) {
         let id = 'i' + String(idx).padStart(3, '0');
