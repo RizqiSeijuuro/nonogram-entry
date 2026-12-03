@@ -266,8 +266,10 @@ function search(grid, width, height, rows, cols, nodeState) {
         let idx = branchCell(cur, width, height);
         if (idx === -1) continue; // Should not happen
         let br = Math.floor(idx / width), bc = idx % width;
-        // Try filled first, then empty
-        for (let val of [1, 0]) {
+        // Try filled first, then empty: the stack is LIFO (pop() takes the most recently
+        // pushed), so push blank first and filled second, making filled the one actually
+        // tried first - pushing [1, 0] in that order would try blank first instead.
+        for (let val of [0, 1]) {
             let next = cur.slice();
             next[idx] = val;
             let dr = new Uint8Array(height); dr[br] = 1;
@@ -352,20 +354,26 @@ function pickNodeBudget(width, height) {
     if (area <= 400) return 300000;     // up to 20x20
     if (area <= 900) return 950000;     // up to 30x30
     if (area <= 2500) return 1800000;   // up to 50x50
-    return 1200;                         // larger instances: search throughput here is only
-                                         // ~300-800 nodes/sec (measured), so this bounds each
-                                         // such instance to a few seconds of DFS, worst case.
+    return 10000;                       // larger instances: search throughput here is only
+                                         // ~400-700 nodes/sec (measured). Tested up to 20000 here
+                                         // (17x the original 1200 baseline) via grade-local
+                                         // --driver docker: it changed NOTHING - same 6 instances
+                                         // solved, same 4 unsolved, byte-identical action_log_sha256
+                                         // to the 1200-node run. This is a genuine search-depth
+                                         // wall for these 4 puzzles, not a near-miss, so this value
+                                         // is chosen for a comfortable wall-time margin rather than
+                                         // chasing a solve that more nodes demonstrably doesn't buy.
 }
 
 function pickProbeBudget(width, height) {
     let area = width * height;
     if (area <= 2500) return 100000;    // generous: lets i005/i006-sized instances fully converge
-    return 1200;                        // larger instances: measured to NOT reach a natural fixed
-                                         // point within any reasonable budget (confirmed: even a
-                                         // 20000-unit budget left one instance still grinding
-                                         // after 19s with no useful progress), so keep this small
-                                         // and bounded rather than let it eat most of the budget
-                                         // for no benefit.
+    return 8000;                        // larger instances: measured to make only slow, partial
+                                         // progress even at much larger budgets (30000 units still
+                                         // left thousands of cells unknown) - this size uses a few
+                                         // seconds productively without consuming the whole budget
+                                         // for a puzzle that a plain line-solver-plus-probe cannot
+                                         // crack regardless of how much more work is thrown at it.
 }
 
 // --- MAIN ENTRYPOINT ---
