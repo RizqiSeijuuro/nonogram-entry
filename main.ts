@@ -191,7 +191,10 @@ function pickNodeBudget(width, height) {
 }
 
 // --- MAIN ENTRYPOINT ---
-if (require.main === module) {
+// Note: `require.main === module` does not reliably hold for a .ts entrypoint
+// under Node's native TypeScript stripping, so main.ts always runs unconditionally
+// (it is only ever invoked directly as the competition's entrypoint, never imported).
+{
     // Puzzle IDs: i001 to i010
     for (let idx = 1; idx <= 10; ++idx) {
         let id = 'i' + String(idx).padStart(3, '0');
