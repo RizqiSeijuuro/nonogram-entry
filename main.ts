@@ -1,6 +1,6 @@
 // main.ts for make.fun nonogram-solver-01-run-20261202 entry
 // Node 22, no npm deps; see RULES.txt and generator for full puzzle format.
-// Implements full line-solver + search with deterministic budget.
+// Implements full line-solver (overlap/leftmost-rightmost, O(L*B)) + search, deterministic budget.
 
 const fs = require('fs');
 const path = require('path');
@@ -28,51 +28,83 @@ function writeSolution(outDir, grid, width, height) {
     fs.writeFileSync(path.join(outDir, 'solution.txt'), body);
 }
 
-// Generate all possible fillings for a line matching clues, given knowns (-1: unknown, 0: empty, 1: filled)
-function lineFillings(length, clues, known) {
-    let memo = {};
-    function go(pos, clueIdx) {
-        const key = pos + ',' + clueIdx;
-        if (key in memo) return memo[key];
-        let res = [];
-        if (clueIdx === clues.length) {
-            for (let i = pos; i < length; ++i) if (known[i] === 1) return [];
-            res.push(Array(length - pos).fill(0));
-        } else {
-            const blk = clues[clueIdx];
-            // Try placing block at pos (must fit, must be valid)
-            for (let j = pos; j <= length - blk; ++j) {
-                let ok = true;
-                for (let k = 0; k < blk; ++k) if (known[j + k] === 0) { ok = false; break; }
-                if (!ok) continue;
-                for (let k = 0; k < blk; ++k) if (known[j + k] === 1 && blk > 1 && k > 0) { /* allow */ }
-                let pre = [];
-                for (let p = pos; p < j; ++p) if (known[p] === 1) { ok = false; break; }
-                if (!ok) continue;
-                let fill = Array(j - pos).fill(0).concat(Array(blk).fill(1));
-                // Next: if not last block, one empty required after
-                if (j + blk < length) fill.push(0);
-                let rest = go(j + blk + (j + blk < length ? 1 : 0), clueIdx + 1);
-                for (let r of rest) res.push(fill.concat(r));
+// Fast line-solver: leftmost/rightmost block placement (classic overlap algo)
+// Inputs: length, clues ([] for 0s), known: -1:unknown, 0:empty, 1:filled
+function lineSolve(length, clues, known) {
+    // Edge: empty clue
+    if (!clues.length) {
+        let mustBlank = Array(length).fill(1);
+        for (let i = 0; i < length; ++i) if (known[i] === 1) return null;
+        return { mustFill: Array(length).fill(0), mustBlank };
+    }
+    let n = clues.length;
+    // Step 1: compute leftmost positions (inclusive, where block can start)
+    let left = Array(n);
+    let pos = 0;
+    for (let i = 0; i < n; ++i) {
+        while (true) {
+            // All cells for this block must not be 0
+            let valid = true;
+            if (pos + clues[i] > length) return null;
+            for (let k = 0; k < clues[i]; ++k) if (known[pos + k] === 0) { valid = false; break; }
+            // Next spot after must be 0 unless last block
+            if (valid && i < n-1 && known[pos + clues[i]] === 1) valid = false;
+            if (valid) break;
+            pos++;
+        }
+        left[i] = pos;
+        // Next: skip over current (must be past block and one zero blank)
+        pos += clues[i];
+        if (i < n-1) pos++;
+    }
+    // Step 2: compute rightmost positions (inclusive, where block can start)
+    let right = Array(n);
+    pos = length;
+    for (let i = n - 1; i >= 0; --i) {
+        pos -= clues[i];
+        let start = pos;
+        while (true) {
+            let valid = true;
+            if (start < 0) return null;
+            for (let k = 0; k < clues[i]; ++k) if (known[start + k] === 0) { valid = false; break; }
+            if (valid && i > 0 && known[start - 1] === 1) valid = false;
+            if (valid) break;
+            start--;
+        }
+        right[i] = start;
+        pos = start;
+        if (i > 0) pos--;
+    }
+    // Step 3: must-fill/must-blank masks
+    let mustFill = Array(length).fill(0);
+    let mustBlank = Array(length).fill(0);
+    // For each block, mark overlap of left[i]..left[i]+clues[i]-1 and right[i]..right[i]+clues[i]-1
+    let used = Array(length).fill(0);
+    for (let i = 0; i < n; ++i) {
+        let lo = left[i], hi = right[i];
+        let block = clues[i];
+        for (let j = 0; j < block; ++j) {
+            for (let p = clamp(lo+j, hi+j, hi+j); p <= clamp(hi+j, lo+j, lo+j); p++) {
+                // Actually, since lo <= hi always (left..right) we only care about any j that is covered by both
+                // Overlap is [max(left[i], right[i]), min(left[i]+clues[i]-1, right[i]+clues[i]-1)]
+                // So cells for block i in [left[i],left[i]+block-1] and [right[i],right[i]+block-1]
+                // The overlap is [Math.max(left[i], right[i]), Math.min(left[i]+block-1, right[i]+block-1)]
+                break;
             }
         }
-        return memo[key] = res.map(list => list.slice(0, length - pos));
+        let o_start = Math.max(left[i], right[i]);
+        let o_end = Math.min(left[i] + block - 1, right[i] + block - 1);
+        for (let j = o_start; j <= o_end; ++j) mustFill[j] = 1;
+        for (let j = left[i]; j < left[i] + block; ++j) used[j] = 1;
+        for (let j = right[i]; j < right[i] + block; ++j) used[j] = 1;
     }
-    let outs = go(0, 0);
-    // All fillings must match known (fix overlength)
-    return outs.filter(filling => filling.length === length &&
-        filling.every((v, i) => known[i] === -1 || known[i] === v));
-}
-
-// Line-solver: given clues, known(s), returns {mustFill: [...], mustBlank: [...]}
-function lineSolve(length, clues, known) {
-    let fillings = lineFillings(length, clues, known);
-    if (fillings.length === 0) return null;
-    let mustFill = Array(length).fill(1);
-    let mustBlank = Array(length).fill(0);
-    for (let f of fillings) for (let i = 0; i < length; ++i) {
-        mustFill[i] &= f[i];
-        mustBlank[i] |= !f[i];
+    // Anything not used by any block and not forced known==1 must be blank
+    for (let i = 0; i < length; ++i) {
+        if (!used[i] && (known[i] !== 1)) mustBlank[i] = 1;
+        // If known filled in a must-blank: contradiction
+        if (mustBlank[i] && known[i] === 1) return null;
+        // If known blank in a must-fill: contradiction
+        if (mustFill[i] && known[i] === 0) return null;
     }
     return { mustFill, mustBlank };
 }
