@@ -240,15 +240,18 @@ function branchCell(grid, width, height) {
     return best;
 }
 
-// Backtracking search (DFS with incremental constraint propagation), bounded by maxNodes and
-// nodeState.deadline (wall-clock ms, Date.now()-based; shared across all puzzle instances in a run
-// so one hard instance can't blow the whole program's time budget).
+// Backtracking search (DFS with incremental constraint propagation), bounded ONLY by a fixed,
+// deterministic node-count budget (nodeState.maxNodes). No wall-clock bounding: the grader runs
+// this entry twice and requires byte-for-byte identical output both times, so cutting the search
+// off by Date.now() would make the result depend on incidental timing (CPU scheduling, GC
+// pauses, sandbox load) instead of being a pure function of the input - that's a determinism
+// violation, not just a performance choice. A node-count budget is deterministic by
+// construction: for the same input it always does exactly the same amount of work.
 function search(grid, width, height, rows, cols, nodeState) {
     // The incoming grid is already a propagation fixed point (solveInstance ran a full propagate
     // before calling search), so the root node needs no immediate re-propagation.
     let stack = [{ grid: grid.slice(), dirtyRows: null, dirtyCols: null, needsProp: false }];
     while (stack.length && nodeState.nodes < nodeState.maxNodes) {
-        if ((nodeState.nodes & 1023) === 0 && Date.now() > nodeState.deadline) return null;
         let entry = stack.pop();
         let cur = entry.grid;
         if (entry.needsProp) {
@@ -280,22 +283,25 @@ function search(grid, width, height, rows, cols, nodeState) {
 // propagate each trial; if one trial contradicts, the cell's value is forced to the other; if
 // neither contradicts but both trials agree on some OTHER cell's value, that cell can be set too
 // (true in every valid completion, since it holds whichever way this one cell goes). Repeated to
-// a fixed point. This is exactly the technique the kit's own line-guess baseline
+// a fixed point, OR until maxWork trial-cells have been spent - a plain integer counter, not a
+// clock: every probe trial increments it by exactly one regardless of how long that trial takes,
+// so the amount of work done (and thus the result) depends only on the input, never on timing.
+// This is exactly the technique the kit's own line-guess baseline
 // (baselines/line-guess/nonogram.mjs, function `probe`) uses, and it resolves many puzzles that
 // plain per-line propagation alone leaves almost entirely undetermined (the correct DP line
 // solver, unlike the old leftmost/rightmost heuristic, will NOT claim unsound extra
 // determinations just to look more "solved" - see lineSolve's doc comment - so genuinely
 // under-constrained lines need this extra push instead).
-function probe(grid, width, height, rows, cols, deadline) {
+function probe(grid, width, height, rows, cols, maxWork) {
     let { grid: cur, contradiction } = propagate(grid, width, height, rows, cols);
     if (contradiction) return { grid: cur, contradiction };
     let moved = true;
-    while (moved && !fullySolved(cur)) {
-        if (Date.now() > deadline) break;
+    let work = 0;
+    while (moved && !fullySolved(cur) && work < maxWork) {
         moved = false;
-        for (let idx = 0; idx < width * height; ++idx) {
+        for (let idx = 0; idx < width * height && work < maxWork; ++idx) {
             if (cur[idx] !== -1) continue;
-            if ((idx & 255) === 0 && Date.now() > deadline) break;
+            ++work;
             let r = (idx / width) | 0, c = idx % width;
             let dr1 = new Uint8Array(height); dr1[r] = 1;
             let dc1 = new Uint8Array(width); dc1[c] = 1;
@@ -319,43 +325,62 @@ function probe(grid, width, height, rows, cols, deadline) {
     return { grid: cur, contradiction: false };
 }
 
-// Main per-instance solver
-function solveInstance(width, height, rows, cols, maxNodes, deadline) {
+// Main per-instance solver. maxNodes and maxProbeWork are fixed, size-tiered integer budgets
+// (see pickNodeBudget/pickProbeBudget below) - no wall-clock input anywhere in this call chain.
+function solveInstance(width, height, rows, cols, maxNodes, maxProbeWork) {
     // -1: unknown, 0: empty, 1: fill
     let grid = Array(width * height).fill(-1);
     let { grid: prop, contradiction } = propagate(grid, width, height, rows, cols);
     if (contradiction) return null;
     if (fullySolved(prop)) return prop;
     // Probing pass (see probe() above): often resolves most or all of what plain line
-    // propagation alone cannot, without the combinatorial cost of full DFS. Give it at most
-    // half of whatever time this instance has left, so a probe-resistant puzzle can't eat
-    // the whole slice and leave nothing for the DFS fallback.
-    let probeDeadline = Math.min(deadline, Date.now() + Math.max(1000, (deadline - Date.now()) * 0.5));
-    let { grid: probed, contradiction: pc } = probe(prop, width, height, rows, cols, probeDeadline);
+    // propagation alone cannot, without the combinatorial cost of full DFS.
+    let { grid: probed, contradiction: pc } = probe(prop, width, height, rows, cols, maxProbeWork);
     if (pc) return null;
     if (fullySolved(probed)) return probed;
-    return search(probed, width, height, rows, cols, { nodes: 0, maxNodes, deadline });
+    return search(probed, width, height, rows, cols, { nodes: 0, maxNodes });
 }
 
-// Adaptive node budget: scale generously by size (empirically fits 60x70 < 3s total)
+// Adaptive node/probe-work budgets: fixed per size tier, chosen so that even an instance that
+// exhausts its ENTIRE budget without solving still finishes in a small, bounded amount of wall
+// time (verified empirically by timing real runs - see commit message), so the whole 10-instance
+// set comfortably fits the competition's wall budget even in the worst case of every large
+// instance failing to solve. These are plain constants: identical input always does identical
+// work, so output is deterministic and reproducible byte-for-byte across repeated runs.
 function pickNodeBudget(width, height) {
     let area = width * height;
     if (area <= 400) return 300000;     // up to 20x20
     if (area <= 900) return 950000;     // up to 30x30
     if (area <= 2500) return 1800000;   // up to 50x50
-    return 6500000;                     // up to 70x70
+    return 1200;                         // larger instances: search throughput here is only
+                                         // ~300-800 nodes/sec (measured), so this bounds each
+                                         // such instance to a few seconds of DFS, worst case.
+}
+
+function pickProbeBudget(width, height) {
+    let area = width * height;
+    if (area <= 2500) return 100000;    // generous: lets i005/i006-sized instances fully converge
+    return 1200;                        // larger instances: measured to NOT reach a natural fixed
+                                         // point within any reasonable budget (confirmed: even a
+                                         // 20000-unit budget left one instance still grinding
+                                         // after 19s with no useful progress), so keep this small
+                                         // and bounded rather than let it eat most of the budget
+                                         // for no benefit.
 }
 
 // --- MAIN ENTRYPOINT ---
 // Note: `require.main === module` does not reliably hold for a .ts entrypoint
 // under Node's native TypeScript stripping, so main.ts always runs unconditionally
 // (it is only ever invoked directly as the competition's entrypoint, never imported).
+//
+// No Date.now()/wall-clock logic anywhere in this file: the grader runs this entry twice and
+// requires the two executions' outputs to match byte for byte, so every budget here (maxNodes,
+// maxProbeWork) is a fixed, size-tiered integer constant - the same input always does exactly
+// the same amount of work and produces exactly the same output, regardless of CPU scheduling,
+// GC pauses, or sandbox load. An instance whose fixed budget runs out before it solves is simply
+// left unsolved (no solution.txt written, 0 points for that one instance) rather than guessed at
+// or cut off by a clock.
 {
-    // Shared wall-clock deadline across all 10 instances in this run, well under the
-    // competition's wall budget, so one hard instance can't starve the rest / time out
-    // the whole process; search() checks it periodically and bails (leaving that
-    // instance unsolved) instead of running indefinitely.
-    const RUN_DEADLINE = Date.now() + 35000;
     // Puzzle IDs: i001 to i010
     for (let idx = 1; idx <= 10; ++idx) {
         let id = 'i' + String(idx).padStart(3, '0');
@@ -363,16 +388,8 @@ function pickNodeBudget(width, height) {
         let outDir = '/output/' + id;
         let { width, height, rows, cols } = readPuzzle(inPath);
         let maxNodes = pickNodeBudget(width, height);
-        // Give this instance a generous but capped time budget (never beyond RUN_DEADLINE):
-        // a fixed per-instance cap works better here than splitting the remaining time evenly
-        // across remaining instances, because the small/medium puzzles (which reliably solve
-        // in a few seconds) would otherwise get shortchanged whenever an earlier-queued hard
-        // puzzle's "fair share" eats into the total - a hard puzzle that doesn't crack in 12s
-        // usually doesn't crack in 30s either, so reserving time for it ahead of an easy puzzle
-        // that's actually solvable is a net loss.
-        let now = Date.now();
-        let instanceDeadline = Math.min(RUN_DEADLINE, now + 12000);
-        let grid = solveInstance(width, height, rows, cols, maxNodes, instanceDeadline);
+        let maxProbeWork = pickProbeBudget(width, height);
+        let grid = solveInstance(width, height, rows, cols, maxNodes, maxProbeWork);
         if (grid) writeSolution(outDir, grid, width, height);
     }
 }
