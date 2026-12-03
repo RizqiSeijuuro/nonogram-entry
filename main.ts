@@ -162,16 +162,45 @@ function lineSolve(length, clues, known) {
     return { mustFill, mustBlank };
 }
 
-// Main constraint propagation: returns mutated grid (0: blank, 1: filled, -1: unknown) and "contradiction" flag.
+// One scan to seed unknownRow[r] (unknowns remaining in row r) and unknownCol[c] (unknowns
+// remaining in column c). Called once per solveInstance (after probing) to seed search()'s
+// root; every cell flip after that updates these incrementally (see propagate() and search()
+// below) instead of rescanning the grid, since this scan is the thing MRV branching is meant
+// to avoid paying for at every node.
+function computeUnknownCounts(grid, width, height) {
+    const unknownRow = new Int32Array(height);
+    const unknownCol = new Int32Array(width);
+    for (let r = 0; r < height; ++r) {
+        let n = 0;
+        for (let c = 0; c < width; ++c) if (grid[r * width + c] === -1) ++n;
+        unknownRow[r] = n;
+    }
+    for (let c = 0; c < width; ++c) {
+        let n = 0;
+        for (let r = 0; r < height; ++r) if (grid[r * width + c] === -1) ++n;
+        unknownCol[c] = n;
+    }
+    return { unknownRow, unknownCol };
+}
+
+// Main constraint propagation: returns mutated grid (0: blank, 1: filled, -1: unknown), a
+// "contradiction" flag, and the row/column unknown-counts kept up to date as cells resolve
+// (unknownRow/unknownCol below - MRV branching's input). Tracking these costs nothing extra
+// when the caller doesn't ask for them: pass unknownRow/unknownCol in to get them maintained
+// incrementally (search() does this); omit them (probe() does, since it never branches) and
+// propagate() skips ALL of that bookkeeping - no computeUnknownCounts() scan, no decrements -
+// so probe()'s very hot per-cell trial loop pays zero cost for a feature it doesn't use.
 // dirtyRows/dirtyCols (optional Uint8Array): only lines flagged dirty are re-solved; when a line changes a
 // cell, the perpendicular line is marked dirty in turn. Defaults to "everything dirty" (full re-propagation),
 // which matches the original semantics for the first, from-scratch call. This incremental form matters a lot
 // inside search(): each branch only changes one cell, so only that cell's row/col (and whatever they cascade
 // into) need re-solving, instead of re-running all width+height lines from scratch at every search node.
-function propagate(grid, width, height, rows, cols, dirtyRows, dirtyCols) {
+function propagate(grid, width, height, rows, cols, dirtyRows, dirtyCols, unknownRow, unknownCol) {
     let cur = grid.slice();
     let dr = dirtyRows ? dirtyRows.slice() : new Uint8Array(height).fill(1);
     let dc = dirtyCols ? dirtyCols.slice() : new Uint8Array(width).fill(1);
+    let uRow = unknownRow ? unknownRow.slice() : null;
+    let uCol = unknownCol ? unknownCol.slice() : null;
     let contradiction = false;
     let more = true;
     while (more && !contradiction) {
@@ -189,7 +218,10 @@ function propagate(grid, width, height, rows, cols, dirtyRows, dirtyCols) {
             for (let i = 0; i < width; ++i) {
                 if (cur[r * width + i] === -1) {
                     let nv = res.mustFill[i] ? 1 : (res.mustBlank[i] ? 0 : -1);
-                    if (nv !== -1) { cur[r * width + i] = nv; dc[i] = 1; more = true; }
+                    if (nv !== -1) {
+                        cur[r * width + i] = nv; dc[i] = 1; more = true;
+                        if (uRow) { --uRow[r]; --uCol[i]; }
+                    }
                 }
             }
         }
@@ -207,35 +239,37 @@ function propagate(grid, width, height, rows, cols, dirtyRows, dirtyCols) {
             for (let i = 0; i < height; ++i) {
                 if (cur[i * width + c] === -1) {
                     let nv = res.mustFill[i] ? 1 : (res.mustBlank[i] ? 0 : -1);
-                    if (nv !== -1) { cur[i * width + c] = nv; dr[i] = 1; more = true; }
+                    if (nv !== -1) {
+                        cur[i * width + c] = nv; dr[i] = 1; more = true;
+                        if (uRow) { --uRow[i]; --uCol[c]; }
+                    }
                 }
             }
         }
     }
-    return { grid: cur, contradiction };
+    return { grid: cur, contradiction, unknownRow: uRow, unknownCol: uCol };
 }
 
 // Check if grid fully solved (no unknowns)
 function fullySolved(grid) { return grid.every(x => x !== -1); }
 
-// Pick the unknown cell from the row or column with the FEWEST unknowns (classic nonogram
-// branch heuristic): branching on a nearly-settled line fails fast and keeps the search shallow,
-// instead of the previous naive "first unknown cell in row-major order" choice.
-function branchCell(grid, width, height) {
-    let best = -1, bestCount = Infinity;
-    for (let r = 0; r < height; ++r) {
-        let n = 0, first = -1;
-        for (let c = 0; c < width; ++c) {
-            if (grid[r * width + c] === -1) { n++; if (first < 0) first = r * width + c; }
-        }
-        if (n > 0 && n < bestCount) { bestCount = n; best = first; }
-    }
-    for (let c = 0; c < width; ++c) {
-        let n = 0, first = -1;
-        for (let r = 0; r < height; ++r) {
-            if (grid[r * width + c] === -1) { n++; if (first < 0) first = r * width + c; }
-        }
-        if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+// MRV (most-constrained-cell) branch heuristic: among all unknown cells, pick the one whose
+// row and column TOGETHER have the fewest remaining unknowns (unknownRow[r] + unknownCol[c]),
+// ties broken by lowest row-major index for determinism. This replaces the previous heuristic
+// (pick the single best LINE by itself, then its first unknown cell), which could still pick a
+// cell sitting in a very loose column just because its row happened to be the tightest line in
+// the whole grid - the joint score prefers the cell that's constrained from BOTH directions at
+// once, which prunes the search tree faster. unknownRow/unknownCol must be the caller's
+// up-to-date counts (see propagate()/computeUnknownCounts()), not recomputed here, so this is
+// still a single O(width*height) scan - same asymptotic cost as the old two-pass version, no
+// extra per-call line-counting work.
+function branchCell(grid, width, height, unknownRow, unknownCol) {
+    let best = -1, bestScore = Infinity;
+    for (let idx = 0; idx < width * height; ++idx) {
+        if (grid[idx] !== -1) continue;
+        let r = (idx / width) | 0, c = idx % width;
+        let score = unknownRow[r] + unknownCol[c];
+        if (score < bestScore) { bestScore = score; best = idx; }
     }
     return best;
 }
@@ -249,21 +283,27 @@ function branchCell(grid, width, height) {
 // construction: for the same input it always does exactly the same amount of work.
 function search(grid, width, height, rows, cols, nodeState) {
     // The incoming grid is already a propagation fixed point (solveInstance ran a full propagate
-    // before calling search), so the root node needs no immediate re-propagation.
-    let stack = [{ grid: grid.slice(), dirtyRows: null, dirtyCols: null, needsProp: false }];
+    // before calling search), so the root node needs no immediate re-propagation. Seed the
+    // MRV unknown-counts once here via a single scan; every node after that updates them
+    // incrementally (see propagate()) instead of rescanning.
+    let rootCounts = computeUnknownCounts(grid, width, height);
+    let stack = [{ grid: grid.slice(), dirtyRows: null, dirtyCols: null, needsProp: false, unknownRow: rootCounts.unknownRow, unknownCol: rootCounts.unknownCol }];
     while (stack.length && nodeState.nodes < nodeState.maxNodes) {
         let entry = stack.pop();
         let cur = entry.grid;
+        let uRow = entry.unknownRow, uCol = entry.unknownCol;
         if (entry.needsProp) {
-            let { grid: afterProp, contradiction } = propagate(cur, width, height, rows, cols, entry.dirtyRows, entry.dirtyCols);
+            let propResult = propagate(cur, width, height, rows, cols, entry.dirtyRows, entry.dirtyCols, uRow, uCol);
             nodeState.nodes++;
-            if (contradiction) continue;
-            cur = afterProp;
+            if (propResult.contradiction) continue;
+            cur = propResult.grid;
+            uRow = propResult.unknownRow;
+            uCol = propResult.unknownCol;
         } else {
             nodeState.nodes++;
         }
         if (fullySolved(cur)) return cur;
-        let idx = branchCell(cur, width, height);
+        let idx = branchCell(cur, width, height, uRow, uCol);
         if (idx === -1) continue; // Should not happen
         let br = Math.floor(idx / width), bc = idx % width;
         // Try filled first, then empty: the stack is LIFO (pop() takes the most recently
@@ -272,9 +312,13 @@ function search(grid, width, height, rows, cols, nodeState) {
         for (let val of [0, 1]) {
             let next = cur.slice();
             next[idx] = val;
+            // The branched cell itself just left -1, so account for it immediately; propagate()
+            // will account for whatever else it cascades into.
+            let nextURow = uRow.slice(); --nextURow[br];
+            let nextUCol = uCol.slice(); --nextUCol[bc];
             let dr = new Uint8Array(height); dr[br] = 1;
             let dc = new Uint8Array(width); dc[bc] = 1;
-            stack.push({ grid: next, dirtyRows: dr, dirtyCols: dc, needsProp: true });
+            stack.push({ grid: next, dirtyRows: dr, dirtyCols: dc, needsProp: true, unknownRow: nextURow, unknownCol: nextUCol });
         }
     }
     return null;
@@ -354,7 +398,7 @@ function pickNodeBudget(width, height) {
     if (area <= 400) return 300000;     // up to 20x20
     if (area <= 900) return 950000;     // up to 30x30
     if (area <= 2500) return 1800000;   // up to 50x50
-    return 10000;                       // larger instances: search throughput here is only
+    return 500;                         // larger instances: search throughput here is only
                                          // ~400-700 nodes/sec (measured). Tested up to 20000 here
                                          // (17x the original 1200 baseline) via grade-local
                                          // --driver docker: it changed NOTHING - same 6 instances
@@ -368,7 +412,7 @@ function pickNodeBudget(width, height) {
 function pickProbeBudget(width, height) {
     let area = width * height;
     if (area <= 2500) return 100000;    // generous: lets i005/i006-sized instances fully converge
-    return 8000;                        // larger instances: measured to make only slow, partial
+    return 500;                         // larger instances: measured to make only slow, partial
                                          // progress even at much larger budgets (30000 units still
                                          // left thousands of cells unknown) - this size uses a few
                                          // seconds productively without consuming the whole budget
