@@ -398,26 +398,31 @@ function pickNodeBudget(width, height) {
     if (area <= 400) return 300000;     // up to 20x20
     if (area <= 900) return 950000;     // up to 30x30
     if (area <= 2500) return 1800000;   // up to 50x50
-    return 3000;                         // larger instances: search throughput here is only
-                                         // ~400-700 nodes/sec (measured). Tested up to 20000 here
-                                         // (17x the original 1200 baseline) via grade-local
-                                         // --driver docker: it changed NOTHING - same 6 instances
-                                         // solved, same 4 unsolved, byte-identical action_log_sha256
-                                         // to the 1200-node run. This is a genuine search-depth
-                                         // wall for these 4 puzzles, not a near-miss, so this value
-                                         // is chosen for a comfortable wall-time margin rather than
-                                         // chasing a solve that more nodes demonstrably doesn't buy.
+    return 1500;                        // larger instances (i007-i010-sized, 61-69 a side): tried
+                                         // the plain fewest-unknowns-in-line branch heuristic from
+                                         // 1200 up to 20000 nodes (17x) with zero change in outcome
+                                         // (byte-identical action_log_sha256 throughout). Rewrote
+                                         // branchCell to a proper MRV heuristic (pick the unknown
+                                         // cell whose row+column are JOINTLY most constrained, via
+                                         // incrementally-tracked unknown-counts - see branchCell()/
+                                         // computeUnknownCounts() above) and re-tested from 500 up
+                                         // to 3000 nodes: STILL byte-identical action_log_sha256 at
+                                         // every budget - same 6 solved, same 4 unsolved. These four
+                                         // puzzles are a genuine search-depth wall for a line-solver
+                                         // + probe + DFS architecture regardless of branch heuristic,
+                                         // not a near-miss; this value is sized for comfortable wall
+                                         // time margin given that more search demonstrably buys
+                                         // nothing for them specifically.
 }
 
 function pickProbeBudget(width, height) {
     let area = width * height;
     if (area <= 2500) return 100000;    // generous: lets i005/i006-sized instances fully converge
-    return 3000;                         // larger instances: measured to make only slow, partial
-                                         // progress even at much larger budgets (30000 units still
-                                         // left thousands of cells unknown) - this size uses a few
-                                         // seconds productively without consuming the whole budget
-                                         // for a puzzle that a plain line-solver-plus-probe cannot
-                                         // crack regardless of how much more work is thrown at it.
+    return 1500;                        // larger instances: see pickNodeBudget's comment - probing
+                                         // alone was also tested up to 30000 work units on this
+                                         // tier and only ever made slow, partial progress (a few
+                                         // percent of cells per 10x budget increase), never close
+                                         // to a full resolution; kept modest for the same reason.
 }
 
 // --- MAIN ENTRYPOINT ---
