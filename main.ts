@@ -156,37 +156,53 @@ function lineSolve(length, clues, known) {
     return { mustFill, mustBlank };
 }
 
-// Main constraint propagation: returns mutated grid (0: blank, 1: filled, -1: unknown) and "contradiction" flag
-function propagate(grid, width, height, rows, cols) {
-    let changed = true, contradiction = false;
+// Main constraint propagation: returns mutated grid (0: blank, 1: filled, -1: unknown) and "contradiction" flag.
+// dirtyRows/dirtyCols (optional Uint8Array): only lines flagged dirty are re-solved; when a line changes a
+// cell, the perpendicular line is marked dirty in turn. Defaults to "everything dirty" (full re-propagation),
+// which matches the original semantics for the first, from-scratch call. This incremental form matters a lot
+// inside search(): each branch only changes one cell, so only that cell's row/col (and whatever they cascade
+// into) need re-solving, instead of re-running all width+height lines from scratch at every search node.
+function propagate(grid, width, height, rows, cols, dirtyRows, dirtyCols) {
     let cur = grid.slice();
-    while (changed && !contradiction) {
-        changed = false;
+    let dr = dirtyRows ? dirtyRows.slice() : new Uint8Array(height).fill(1);
+    let dc = dirtyCols ? dirtyCols.slice() : new Uint8Array(width).fill(1);
+    let contradiction = false;
+    let more = true;
+    while (more && !contradiction) {
+        more = false;
         // Rows
         for (let r = 0; r < height; ++r) {
-            const line = cur.slice(r * width, (r + 1) * width);
+            if (!dr[r]) continue;
+            dr[r] = 0;
+            let hasUnknown = false;
+            const line = new Array(width);
+            for (let i = 0; i < width; ++i) { line[i] = cur[r * width + i]; if (line[i] === -1) hasUnknown = true; }
+            if (!hasUnknown) continue;
             let res = lineSolve(width, rows[r], line);
             if (!res) { contradiction = true; break; }
             for (let i = 0; i < width; ++i) {
-                let v = cur[r * width + i];
-                let nv = v;
-                if (res.mustFill[i] && v === -1) { nv = 1; changed = true; }
-                if (res.mustBlank[i] && v === -1) { nv = 0; changed = true; }
-                cur[r * width + i] = nv;
+                if (cur[r * width + i] === -1) {
+                    let nv = res.mustFill[i] ? 1 : (res.mustBlank[i] ? 0 : -1);
+                    if (nv !== -1) { cur[r * width + i] = nv; dc[i] = 1; more = true; }
+                }
             }
         }
         if (contradiction) break;
         // Columns
         for (let c = 0; c < width; ++c) {
-            let col = Array(height).fill(0).map((_, r) => cur[r * width + c]);
+            if (!dc[c]) continue;
+            dc[c] = 0;
+            let hasUnknown = false;
+            const col = new Array(height);
+            for (let i = 0; i < height; ++i) { col[i] = cur[i * width + c]; if (col[i] === -1) hasUnknown = true; }
+            if (!hasUnknown) continue;
             let res = lineSolve(height, cols[c], col);
             if (!res) { contradiction = true; break; }
             for (let i = 0; i < height; ++i) {
-                let v = cur[i * width + c];
-                let nv = v;
-                if (res.mustFill[i] && v === -1) { nv = 1; changed = true; }
-                if (res.mustBlank[i] && v === -1) { nv = 0; changed = true; }
-                cur[i * width + c] = nv;
+                if (cur[i * width + c] === -1) {
+                    let nv = res.mustFill[i] ? 1 : (res.mustBlank[i] ? 0 : -1);
+                    if (nv !== -1) { cur[i * width + c] = nv; dr[i] = 1; more = true; }
+                }
             }
         }
     }
@@ -196,36 +212,123 @@ function propagate(grid, width, height, rows, cols) {
 // Check if grid fully solved (no unknowns)
 function fullySolved(grid) { return grid.every(x => x !== -1); }
 
-// Backtracking search (DFS with constraint propagation), bounded by maxNodes.
+// Pick the unknown cell from the row or column with the FEWEST unknowns (classic nonogram
+// branch heuristic): branching on a nearly-settled line fails fast and keeps the search shallow,
+// instead of the previous naive "first unknown cell in row-major order" choice.
+function branchCell(grid, width, height) {
+    let best = -1, bestCount = Infinity;
+    for (let r = 0; r < height; ++r) {
+        let n = 0, first = -1;
+        for (let c = 0; c < width; ++c) {
+            if (grid[r * width + c] === -1) { n++; if (first < 0) first = r * width + c; }
+        }
+        if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+    }
+    for (let c = 0; c < width; ++c) {
+        let n = 0, first = -1;
+        for (let r = 0; r < height; ++r) {
+            if (grid[r * width + c] === -1) { n++; if (first < 0) first = r * width + c; }
+        }
+        if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+    }
+    return best;
+}
+
+// Backtracking search (DFS with incremental constraint propagation), bounded by maxNodes and
+// nodeState.deadline (wall-clock ms, Date.now()-based; shared across all puzzle instances in a run
+// so one hard instance can't blow the whole program's time budget).
 function search(grid, width, height, rows, cols, nodeState) {
-    let stack = [{ grid: grid.slice(), depth: 0 }];
+    // The incoming grid is already a propagation fixed point (solveInstance ran a full propagate
+    // before calling search), so the root node needs no immediate re-propagation.
+    let stack = [{ grid: grid.slice(), dirtyRows: null, dirtyCols: null, needsProp: false }];
     while (stack.length && nodeState.nodes < nodeState.maxNodes) {
-        let { grid: cur } = stack.pop();
-        let { grid: afterProp, contradiction } = propagate(cur, width, height, rows, cols);
-        nodeState.nodes++;
-        if (contradiction) continue;
-        if (fullySolved(afterProp)) return afterProp;
-        // Choose next unknown (row-major order)
-        let idx = afterProp.findIndex(x => x === -1);
+        if ((nodeState.nodes & 1023) === 0 && Date.now() > nodeState.deadline) return null;
+        let entry = stack.pop();
+        let cur = entry.grid;
+        if (entry.needsProp) {
+            let { grid: afterProp, contradiction } = propagate(cur, width, height, rows, cols, entry.dirtyRows, entry.dirtyCols);
+            nodeState.nodes++;
+            if (contradiction) continue;
+            cur = afterProp;
+        } else {
+            nodeState.nodes++;
+        }
+        if (fullySolved(cur)) return cur;
+        let idx = branchCell(cur, width, height);
         if (idx === -1) continue; // Should not happen
+        let br = Math.floor(idx / width), bc = idx % width;
         // Try filled first, then empty
         for (let val of [1, 0]) {
-            let next = afterProp.slice();
+            let next = cur.slice();
             next[idx] = val;
-            stack.push({ grid: next });
+            let dr = new Uint8Array(height); dr[br] = 1;
+            let dc = new Uint8Array(width); dc[bc] = 1;
+            stack.push({ grid: next, dirtyRows: dr, dirtyCols: dc, needsProp: true });
         }
     }
     return null;
 }
 
+// Probing: a cheap(ish) middle ground between plain line propagation and full backtracking
+// search. For each still-unknown cell, tentatively force it to 1, then to 0, and incrementally
+// propagate each trial; if one trial contradicts, the cell's value is forced to the other; if
+// neither contradicts but both trials agree on some OTHER cell's value, that cell can be set too
+// (true in every valid completion, since it holds whichever way this one cell goes). Repeated to
+// a fixed point. This is exactly the technique the kit's own line-guess baseline
+// (baselines/line-guess/nonogram.mjs, function `probe`) uses, and it resolves many puzzles that
+// plain per-line propagation alone leaves almost entirely undetermined (the correct DP line
+// solver, unlike the old leftmost/rightmost heuristic, will NOT claim unsound extra
+// determinations just to look more "solved" - see lineSolve's doc comment - so genuinely
+// under-constrained lines need this extra push instead).
+function probe(grid, width, height, rows, cols, deadline) {
+    let { grid: cur, contradiction } = propagate(grid, width, height, rows, cols);
+    if (contradiction) return { grid: cur, contradiction };
+    let moved = true;
+    while (moved && !fullySolved(cur)) {
+        if (Date.now() > deadline) break;
+        moved = false;
+        for (let idx = 0; idx < width * height; ++idx) {
+            if (cur[idx] !== -1) continue;
+            if ((idx & 255) === 0 && Date.now() > deadline) break;
+            let r = (idx / width) | 0, c = idx % width;
+            let dr1 = new Uint8Array(height); dr1[r] = 1;
+            let dc1 = new Uint8Array(width); dc1[c] = 1;
+            let gridA = cur.slice(); gridA[idx] = 1;
+            let resA = propagate(gridA, width, height, rows, cols, dr1, dc1);
+            let dr0 = new Uint8Array(height); dr0[r] = 1;
+            let dc0 = new Uint8Array(width); dc0[c] = 1;
+            let gridB = cur.slice(); gridB[idx] = 0;
+            let resB = propagate(gridB, width, height, rows, cols, dr0, dc0);
+            if (resA.contradiction && resB.contradiction) return { grid: cur, contradiction: true };
+            if (resA.contradiction) { cur = resB.grid; moved = true; continue; }
+            if (resB.contradiction) { cur = resA.grid; moved = true; continue; }
+            for (let i = 0; i < cur.length; ++i) {
+                if (cur[i] === -1 && resA.grid[i] !== -1 && resA.grid[i] === resB.grid[i]) {
+                    cur[i] = resA.grid[i];
+                    moved = true;
+                }
+            }
+        }
+    }
+    return { grid: cur, contradiction: false };
+}
+
 // Main per-instance solver
-function solveInstance(width, height, rows, cols, maxNodes) {
+function solveInstance(width, height, rows, cols, maxNodes, deadline) {
     // -1: unknown, 0: empty, 1: fill
     let grid = Array(width * height).fill(-1);
     let { grid: prop, contradiction } = propagate(grid, width, height, rows, cols);
     if (contradiction) return null;
     if (fullySolved(prop)) return prop;
-    return search(prop, width, height, rows, cols, { nodes: 0, maxNodes });
+    // Probing pass (see probe() above): often resolves most or all of what plain line
+    // propagation alone cannot, without the combinatorial cost of full DFS. Give it at most
+    // half of whatever time this instance has left, so a probe-resistant puzzle can't eat
+    // the whole slice and leave nothing for the DFS fallback.
+    let probeDeadline = Math.min(deadline, Date.now() + Math.max(1000, (deadline - Date.now()) * 0.5));
+    let { grid: probed, contradiction: pc } = probe(prop, width, height, rows, cols, probeDeadline);
+    if (pc) return null;
+    if (fullySolved(probed)) return probed;
+    return search(probed, width, height, rows, cols, { nodes: 0, maxNodes, deadline });
 }
 
 // Adaptive node budget: scale generously by size (empirically fits 60x70 < 3s total)
@@ -242,6 +345,11 @@ function pickNodeBudget(width, height) {
 // under Node's native TypeScript stripping, so main.ts always runs unconditionally
 // (it is only ever invoked directly as the competition's entrypoint, never imported).
 {
+    // Shared wall-clock deadline across all 10 instances in this run, well under the
+    // competition's wall budget, so one hard instance can't starve the rest / time out
+    // the whole process; search() checks it periodically and bails (leaving that
+    // instance unsolved) instead of running indefinitely.
+    const RUN_DEADLINE = Date.now() + 45000;
     // Puzzle IDs: i001 to i010
     for (let idx = 1; idx <= 10; ++idx) {
         let id = 'i' + String(idx).padStart(3, '0');
@@ -249,7 +357,13 @@ function pickNodeBudget(width, height) {
         let outDir = '/output/' + id;
         let { width, height, rows, cols } = readPuzzle(inPath);
         let maxNodes = pickNodeBudget(width, height);
-        let grid = solveInstance(width, height, rows, cols, maxNodes);
+        // Give this instance a fair share of whatever run time is left (never beyond
+        // RUN_DEADLINE), so one hard puzzle can't starve the ones still to come.
+        let remainingInstances = 11 - idx;
+        let now = Date.now();
+        let share = Math.max(1000, (RUN_DEADLINE - now) / remainingInstances);
+        let instanceDeadline = Math.min(RUN_DEADLINE, now + share);
+        let grid = solveInstance(width, height, rows, cols, maxNodes, instanceDeadline);
         if (grid) writeSolution(outDir, grid, width, height);
     }
 }
